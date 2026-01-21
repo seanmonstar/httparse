@@ -1305,6 +1305,12 @@ pub fn parse_chunk_size(buf: &[u8])
             b'\t' | b' ' if !in_ext && !in_chunk_size => {}
             // LWS can follow the chunk size, but no more digits can come
             b'\t' | b' ' if in_chunk_size => in_chunk_size = false,
+            // A bare newline during an extension is not legal, and though we
+            // don't care normally (see next pattern), some _other_ parsers
+            // wrongly treat it as the end of a chunk size header. Since this
+            // can result in possible message smuggling, we choose to reject
+            // that specific byte.
+            b'\n' if in_ext => return Err(InvalidChunkSize),
             // We allow any arbitrary octet once we are in the extension, since
             // they all get ignored anyway. According to the HTTP spec, valid
             // extensions would have a more strict syntax:
@@ -1986,6 +1992,7 @@ mod tests {
         assert_eq!(parse_chunk_size(b"3086d\r\n"), Ok(Status::Complete((7, 198765))));
         assert_eq!(parse_chunk_size(b"3735AB1;foo bar*\r\n"), Ok(Status::Complete((18, 57891505))));
         assert_eq!(parse_chunk_size(b"3735ab1 ; baz \r\n"), Ok(Status::Complete((16, 57891505))));
+        assert_eq!(parse_chunk_size(b"5;foo\nbar\r\n"), Err(crate::InvalidChunkSize));
         assert_eq!(parse_chunk_size(b"77a65\r"), Ok(Status::Partial));
         assert_eq!(parse_chunk_size(b"ab"), Ok(Status::Partial));
         assert_eq!(parse_chunk_size(b"567f8a\rfoo"), Err(crate::InvalidChunkSize));
