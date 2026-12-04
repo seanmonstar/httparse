@@ -209,6 +209,7 @@ impl<T> Status<T> {
 #[derive(Clone, Debug, Default)]
 pub struct ParserConfig {
     allow_spaces_after_header_name_in_responses: bool,
+    allow_spaces_after_header_name_in_requests: bool,
     allow_obsolete_multiline_headers_in_responses: bool,
     allow_multiple_spaces_in_request_line_delimiters: bool,
     allow_multiple_spaces_in_response_status_delimiters: bool,
@@ -224,6 +225,22 @@ impl ParserConfig {
         value: bool,
     ) -> &mut Self {
         self.allow_spaces_after_header_name_in_responses = value;
+        self
+    }
+
+    /// Sets whether spaces and tabs should be allowed after header names in requests.
+    ///
+    /// # Security
+    ///
+    /// RFC 9112 §5.1 forbids whitespace between a header field name and the colon in requests.
+    /// Enabling this option in proxies or servers can introduce request-smuggling mismatches if
+    /// upstream/downstream peers interpret such headers differently. Only enable when strict
+    /// backwards compatibility with non-compliant clients is required.
+    pub fn allow_spaces_after_header_name_in_requests(
+        &mut self,
+        value: bool,
+    ) -> &mut Self {
+        self.allow_spaces_after_header_name_in_requests = value;
         self
     }
 
@@ -504,7 +521,7 @@ impl<'h, 'b> Request<'h, 'b> {
             &mut headers,
             &mut bytes,
             &HeaderParserConfig {
-                allow_spaces_after_header_name: false,
+                allow_spaces_after_header_name: config.allow_spaces_after_header_name_in_requests,
                 allow_obsolete_multiline_headers: false,
                 allow_space_before_first_header_name: config.allow_space_before_first_header_name,
                 ignore_invalid_headers: config.ignore_invalid_headers_in_requests
@@ -2305,6 +2322,52 @@ mod tests {
             .ignore_invalid_headers_in_responses(true)
             .parse_request(&mut request, REQUEST);
         assert_eq!(result, Err(crate::Error::HeaderName));
+    }
+
+    #[test]
+    fn test_allow_request_with_whitespace_between_header_name_and_colon() {
+        const REQUEST: &[u8] =
+            b"GET / HTTP/1.1\r\nAccess-Control-Allow-Credentials \t: true\r\nBread: baguette\r\n\r\n";
+
+        let mut headers = [EMPTY_HEADER; 2];
+        let mut request = Request::new(&mut headers[..]);
+
+        // Rejected by default.
+        assert_eq!(
+            crate::ParserConfig::default().parse_request(&mut request, REQUEST),
+            Err(crate::Error::HeaderName)
+        );
+
+        // Allowed when configured on requests.
+        let result = crate::ParserConfig::default()
+            .allow_spaces_after_header_name_in_requests(true)
+            .parse_request(&mut request, REQUEST);
+        assert_eq!(result, Ok(Status::Complete(77)));
+        assert_eq!(request.version.unwrap(), 1);
+        assert_eq!(request.method.unwrap(), "GET");
+        assert_eq!(request.path.unwrap(), "/");
+        assert_eq!(request.headers.len(), 2);
+        assert_eq!(request.headers[0].name, "Access-Control-Allow-Credentials");
+        assert_eq!(request.headers[0].value, &b"true"[..]);
+        assert_eq!(request.headers[1].name, "Bread");
+        assert_eq!(request.headers[1].value, &b"baguette"[..]);
+
+        // Spaces inside a header name or empty header names must still be rejected.
+        const SPACE_IN_NAME: &[u8] = b"GET / HTTP/1.1\r\nHost name : example.com\r\n\r\n";
+        assert_eq!(
+            crate::ParserConfig::default()
+                .allow_spaces_after_header_name_in_requests(true)
+                .parse_request(&mut request, SPACE_IN_NAME),
+            Err(crate::Error::HeaderName)
+        );
+
+        const EMPTY_NAME: &[u8] = b"GET / HTTP/1.1\r\n : hello\r\n\r\n";
+        assert_eq!(
+            crate::ParserConfig::default()
+                .allow_spaces_after_header_name_in_requests(true)
+                .parse_request(&mut request, EMPTY_NAME),
+            Err(crate::Error::HeaderName)
+        );
     }
 
     #[test]
