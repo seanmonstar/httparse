@@ -7,11 +7,13 @@ pub unsafe fn match_uri_vectored(bytes: &mut Bytes) {
 
         let advance = match_url_char_32_avx(bytes.as_ref());
 
-        bytes.advance(advance);
-
         if advance != 32 {
+            bytes.advance(advance);
             return;
         }
+        // Advance by a constant. Advancing by `advance` before the check
+        // makes each load wait for the previous compare to finish.
+        bytes.advance(32);
     }
     // NOTE: use SWAR for <32B, more efficient than falling back to SSE4.2
     super::swar::match_uri_vectored(bytes)
@@ -82,11 +84,13 @@ unsafe fn match_url_char_32_avx(buf: &[u8]) -> usize {
 pub unsafe fn match_header_value_vectored(bytes: &mut Bytes) {
     while bytes.as_ref().len() >= 32 {
         let advance = match_header_value_char_32_avx(bytes.as_ref());
-        bytes.advance(advance);
 
         if advance != 32 {
+            bytes.advance(advance);
             return;
         }
+        // Advance by a constant. See `match_uri_vectored`.
+        bytes.advance(32);
     }
     // NOTE: use SWAR for <32B, more efficient than falling back to SSE4.2
     super::swar::match_header_value_vectored(bytes)

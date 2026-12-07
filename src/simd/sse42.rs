@@ -5,11 +5,13 @@ pub unsafe fn match_uri_vectored(bytes: &mut Bytes) {
     while bytes.as_ref().len() >= 16 {
         let advance = match_url_char_16_sse(bytes.as_ref());
 
-        bytes.advance(advance);
-
         if advance != 16 {
+            bytes.advance(advance);
             return;
         }
+        // Advance by a constant. Advancing by `advance` before the check
+        // makes each load wait for the previous compare to finish.
+        bytes.advance(16);
     }
     super::swar::match_uri_vectored(bytes);
 }
@@ -44,11 +46,13 @@ unsafe fn match_url_char_16_sse(buf: &[u8]) -> usize {
 pub unsafe fn match_header_value_vectored(bytes: &mut Bytes) {
     while bytes.as_ref().len() >= 16 {
         let advance = match_header_value_char_16_sse(bytes.as_ref());
-        bytes.advance(advance);
 
-       if advance != 16 {
+        if advance != 16 {
+            bytes.advance(advance);
             return;
-       }
+        }
+        // Advance by a constant. See `match_uri_vectored`.
+        bytes.advance(16);
     }
     super::swar::match_header_value_vectored(bytes);
 }
