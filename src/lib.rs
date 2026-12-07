@@ -1198,17 +1198,13 @@ fn parse_headers_iter_uninit<'a>(
             };
 
             // trim trailing whitespace in the header
-            let header_value = if let Some(last_visible) = value_slice
-                .iter()
-                .rposition(|b| *b != b' ' && *b != b'\t' && *b != b'\r' && *b != b'\n')
-            {
-                // There is at least one non-whitespace character.
-                &value_slice[0..last_visible+1]
-            } else {
-                // There is no non-whitespace character. This can only happen when value_slice is
-                // empty.
-                value_slice
-            };
+            //
+            // A slice pattern needs no index. That keeps the bounds check and
+            // its panic path out of this function.
+            let mut header_value = value_slice;
+            while let [rest @ .., b' ' | b'\t' | b'\r' | b'\n'] = header_value {
+                header_value = rest;
+            }
 
             *uninit_header = MaybeUninit::new(Header {
                 name: header_name,
