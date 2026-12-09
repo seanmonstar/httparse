@@ -427,6 +427,26 @@ impl ParserConfig {
     ) -> Result<usize> {
         response.parse_with_config_and_uninit_headers(buf, self, headers)
     }
+
+    /// Parses a buffer of response header fields with this configuration.
+    pub fn parse_headers<'b: 'h, 'h>(
+        &self,
+        src: &'b [u8],
+        mut dst: &'h mut [Header<'b>],
+    ) -> Result<(usize, &'h [Header<'b>])> {
+        let mut iter = Bytes::new(src);
+        let pos = complete!(parse_headers_iter(
+            &mut dst,
+            &mut iter,
+            &HeaderParserConfig {
+                allow_spaces_after_header_name: self.allow_spaces_after_header_name_in_responses,
+                allow_obsolete_multiline_headers: self.allow_obsolete_multiline_headers_in_responses,
+                allow_space_before_first_header_name: self.allow_space_before_first_header_name,
+                ignore_invalid_headers: self.ignore_invalid_headers_in_responses,
+            },
+        ));
+        Ok(Status::Complete((pos, dst)))
+    }
 }
 
 /// A parsed Request.
@@ -948,6 +968,8 @@ fn parse_code(bytes: &mut Bytes<'_>) -> Result<u16> {
 /// headers. The length of the slice will be equal to the number of properly
 /// parsed headers.
 ///
+/// To customize parsing behavior, use [`ParserConfig::parse_headers`].
+///
 /// # Example
 ///
 /// ```
@@ -961,11 +983,9 @@ fn parse_code(bytes: &mut Bytes<'_>) -> Result<u16> {
 /// ```
 pub fn parse_headers<'b: 'h, 'h>(
     src: &'b [u8],
-    mut dst: &'h mut [Header<'b>],
+    dst: &'h mut [Header<'b>],
 ) -> Result<(usize, &'h [Header<'b>])> {
-    let mut iter = Bytes::new(src);
-    let pos = complete!(parse_headers_iter(&mut dst, &mut iter, &HeaderParserConfig::default()));
-    Ok(Status::Complete((pos, dst)))
+    ParserConfig::default().parse_headers(src, dst)
 }
 
 #[inline]
@@ -1321,7 +1341,7 @@ pub fn parse_chunk_size(buf: &[u8])
 
 #[cfg(test)]
 mod tests {
-    use super::{Error, Request, Response, Status, EMPTY_HEADER, parse_chunk_size};
+    use super::{Error, Header, Request, Response, Status, EMPTY_HEADER, parse_chunk_size};
 
     const NUM_OF_HEADERS: usize = 4;
 
@@ -1948,6 +1968,27 @@ mod tests {
         assert_eq!(response.headers.len(), 1);
         assert_eq!(response.headers[0].name, "Line-Folded-Header");
         assert_eq!(response.headers[0].value, &b"hello  \r\n \r\n there"[..]);
+    }
+
+    #[test]
+    fn test_parse_headers_with_obsolete_line_folding() {
+        const HEADERS: &[u8] = b"Line-Folded-Header: hello\r\n there\r\n\r\n";
+
+        let mut headers = [EMPTY_HEADER; 1];
+        let result = crate::ParserConfig::default()
+            .allow_obsolete_multiline_headers_in_responses(true)
+            .parse_headers(HEADERS, &mut headers);
+
+        assert_eq!(
+            result,
+            Ok(Status::Complete((
+                HEADERS.len(),
+                &[Header {
+                    name: "Line-Folded-Header",
+                    value: b"hello\r\n there",
+                }][..],
+            )))
+        );
     }
 
     static RESPONSE_WITH_OBSOLETE_LINE_FOLDING_IN_EMPTY_HEADER: &[u8] =
