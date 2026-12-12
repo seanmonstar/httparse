@@ -10,10 +10,8 @@
 //!
 //! A push library for parsing HTTP/1.x requests and responses.
 //!
-//! The focus is on speed and safety. Unsafe code is used to keep parsing fast,
-//! but unsafety is contained in a submodule, with invariants enforced. The
-//! parsing internals use an `Iterator` instead of direct indexing, while
-//! skipping bounds checks.
+//! The parser tracks a position within a borrowed byte slice so it can
+//! return request and response fields without copying them.
 //!
 //! SIMD optimizations are enabled automatically when available.
 //! If building an executable to be run on multiple platforms, and thus
@@ -563,18 +561,14 @@ fn skip_empty_lines(bytes: &mut Bytes<'_>) -> Result<()> {
         let b = bytes.peek();
         match b {
             Some(b'\r') => {
-                // SAFETY: peeked and found `\r`, so it's safe to bump 1 pos
-                unsafe { bytes.bump() };
+                bytes.bump();
                 expect!(bytes.next() == b'\n' => Err(Error::NewLine));
             }
             Some(b'\n') => {
-                // SAFETY: peeked and found `\n`, so it's safe to bump 1 pos
-                unsafe {
-                    bytes.bump();
-                }
+                bytes.bump();
             }
             Some(..) => {
-                bytes.slice();
+                bytes.commit();
                 return Ok(Status::Complete(()));
             }
             None => return Ok(Status::Partial),
@@ -588,11 +582,10 @@ fn skip_spaces(bytes: &mut Bytes<'_>) -> Result<()> {
         let b = bytes.peek();
         match b {
             Some(b' ') => {
-                // SAFETY: peeked and found ` `, so it's safe to bump 1 pos
-                unsafe { bytes.bump() };
+                bytes.bump();
             }
             Some(..) => {
-                bytes.slice();
+                bytes.commit();
                 return Ok(Status::Complete(()));
             }
             None => return Ok(Status::Partial),
@@ -687,16 +680,16 @@ impl<'h, 'b> Response<'h, 'b> {
                 if config.allow_multiple_spaces_in_response_status_delimiters {
                     complete!(skip_spaces(&mut bytes));
                 }
-                bytes.slice();
+                bytes.commit();
                 self.reason = Some(complete!(parse_reason(&mut bytes)));
             },
             b'\r' => {
                 expect!(bytes.next() == b'\n' => Err(Error::Status));
-                bytes.slice();
+                bytes.commit();
                 self.reason = Some("");
             },
             b'\n' => {
-                bytes.slice();
+                bytes.commit();
                 self.reason = Some("");
             }
             _ => return Err(Error::Status),
@@ -757,7 +750,7 @@ impl fmt::Debug for Header<'_> {
 /// ```
 pub const EMPTY_HEADER: Header<'static> = Header { name: "", value: b"" };
 
-#[inline]
+#[inline(always)]
 #[doc(hidden)]
 #[allow(missing_docs)]
 // WARNING: Exported for internal benchmarks, not fit for public consumption
@@ -765,10 +758,7 @@ pub fn parse_version(bytes: &mut Bytes) -> Result<u8> {
     if let Some(eight) = bytes.peek_n::<8>() {
         const H10: u64 = u64::from_ne_bytes(*b"HTTP/1.0");
         const H11: u64 = u64::from_ne_bytes(*b"HTTP/1.1");
-        // SAFETY: peek_n before ensures within bounds
-        unsafe {
-            bytes.advance(8);
-        }
+        bytes.advance(8);
         return match u64::from_ne_bytes(eight) {
             H10 => Ok(Status::Complete(0)),
             H11 => Ok(Status::Complete(1)),
@@ -790,7 +780,7 @@ pub fn parse_version(bytes: &mut Bytes) -> Result<u8> {
     Ok(Status::Partial)
 }
 
-#[inline]
+#[inline(always)]
 #[doc(hidden)]
 #[allow(missing_docs)]
 // WARNING: Exported for internal benchmarks, not fit for public consumption
@@ -799,25 +789,14 @@ pub fn parse_method<'a>(bytes: &mut Bytes<'a>) -> Result<&'a str> {
     const POST: [u8; 4] = *b"POST";
     match bytes.peek_n::<4>() {
         Some(GET) => {
-            // SAFETY: we matched "GET " which has 4 bytes and is ASCII
-            let method = unsafe {
-                bytes.advance(4); // advance cursor past "GET "
-                str::from_utf8_unchecked(bytes.slice_skip(1)) // "GET" without space
-            };
-            Ok(Status::Complete(method))
+            bytes.advance(4);
+            // SAFETY: the method matched the ASCII bytes for GET.
+            Ok(Status::Complete(unsafe { str::from_utf8_unchecked(bytes.slice_skip(1)) }))
         }
-        // SAFETY:
-        // If `bytes.peek_n...` returns a Some([u8; 4]),
-        // then we are assured that `bytes` contains at least 4 bytes.
-        // Thus `bytes.len() >= 4`,
-        // and it is safe to peek at byte 4 with `bytes.peek_ahead(4)`.
-        Some(POST) if unsafe { bytes.peek_ahead(4) } == Some(b' ') => {
-            // SAFETY: we matched "POST " which has 5 bytes
-            let method = unsafe {
-                bytes.advance(5); // advance cursor past "POST "
-                str::from_utf8_unchecked(bytes.slice_skip(1)) // "POST" without space
-            };
-            Ok(Status::Complete(method))
+        Some(POST) if bytes.peek_ahead(4) == Some(b' ') => {
+            bytes.advance(5);
+            // SAFETY: the method matched the ASCII bytes for POST.
+            Ok(Status::Complete(unsafe { str::from_utf8_unchecked(bytes.slice_skip(1)) }))
         }
         _ => parse_token(bytes),
     }
@@ -836,51 +815,28 @@ pub fn parse_method<'a>(bytes: &mut Bytes<'a>) -> Result<&'a str> {
 /// >
 /// > Non-US-ASCII content in header fields and the reason phrase
 /// > has been obsoleted and made opaque (the TEXT rule was removed).
-#[inline]
+#[inline(always)]
 fn parse_reason<'a>(bytes: &mut Bytes<'a>) -> Result<&'a str> {
     let mut seen_obs_text = false;
-    loop {
+    let skip = loop {
         let b = next!(bytes);
         if b == b'\r' {
             expect!(bytes.next() == b'\n' => Err(Error::Status));
-            return Ok(Status::Complete(
-                // SAFETY: (1) calling bytes.slice_skip(2) is safe, because at least two next! calls
-                // advance the bytes iterator.
-                // (2) calling from_utf8_unchecked is safe, because the bytes returned by slice_skip
-                // were validated to be allowed US-ASCII chars by the other arms of the if/else or
-                // otherwise `seen_obs_text` is true and an empty string is returned instead.
-                unsafe {
-                    let bytes = bytes.slice_skip(2);
-                    if !seen_obs_text {
-                        // all bytes up till `i` must have been HTAB / SP / VCHAR
-                        str::from_utf8_unchecked(bytes)
-                    } else {
-                        // obs-text characters were found, so return the fallback empty string
-                        ""
-                    }
-                },
-            ));
+            break 2;
         } else if b == b'\n' {
-            return Ok(Status::Complete(
-                // SAFETY: (1) calling bytes.slice_skip(1) is safe, because at least one next! call
-                // advance the bytes iterator.
-                // (2) see (2) of safety comment above.
-                unsafe {
-                    let bytes = bytes.slice_skip(1);
-                    if !seen_obs_text {
-                        // all bytes up till `i` must have been HTAB / SP / VCHAR
-                        str::from_utf8_unchecked(bytes)
-                    } else {
-                        // obs-text characters were found, so return the fallback empty string
-                        ""
-                    }
-                },
-            ));
+            break 1;
         } else if !(b == 0x09 || b == b' ' || (0x21..=0x7E).contains(&b) || b >= 0x80) {
             return Err(Error::Status);
         } else if b >= 0x80 {
             seen_obs_text = true;
         }
+    };
+    let reason = bytes.slice_skip(skip);
+    if seen_obs_text {
+        Ok(Status::Complete(""))
+    } else {
+        // SAFETY: all bytes in the reason phrase were ASCII.
+        Ok(Status::Complete(unsafe { str::from_utf8_unchecked(reason) }))
     }
 }
 
@@ -905,7 +861,7 @@ fn parse_token<'a>(bytes: &mut Bytes<'a>) -> Result<&'a str> {
     }
 }
 
-#[inline]
+#[inline(always)]
 #[doc(hidden)]
 #[allow(missing_docs)]
 // WARNING: Exported for internal benchmarks, not fit for public consumption
@@ -920,8 +876,7 @@ pub fn parse_uri<'a>(bytes: &mut Bytes<'a>) -> Result<&'a str> {
             return Err(Error::Token);
         }
 
-        // SAFETY: all bytes up till `i` must have been `is_token` and therefore also utf-8.
-        match str::from_utf8(unsafe { bytes.slice_skip(1) }) {
+        match str::from_utf8(bytes.slice_skip(1)) {
             Ok(uri) => Ok(Status::Complete(uri)),
             Err(_) => Err(Error::Token),
         }
@@ -930,7 +885,7 @@ pub fn parse_uri<'a>(bytes: &mut Bytes<'a>) -> Result<&'a str> {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn parse_code(bytes: &mut Bytes<'_>) -> Result<u16> {
     let hundreds = expect!(bytes.next() == b'0'..=b'9' => Err(Error::Status));
     let tens = expect!(bytes.next() == b'0'..=b'9' => Err(Error::Status));
@@ -1010,6 +965,7 @@ struct HeaderParserConfig {
  * Also it promises `headers` get shrunk to number of initialized headers,
  * so casting the other way around after calling this function is safe
  */
+#[inline(always)]
 fn parse_headers_iter_uninit<'a>(
     headers: &mut &mut [MaybeUninit<Header<'a>>],
     bytes: &mut Bytes<'a>,
@@ -1040,8 +996,7 @@ fn parse_headers_iter_uninit<'a>(
         headers,
         num_headers: 0,
     };
-    // Track starting pointer to calculate the number of bytes parsed.
-    let start = bytes.as_ref().as_ptr() as usize;
+    let start_len = bytes.len();
     let mut result = Err(Error::TooManyHeaders);
 
     let mut iter = autoshrink.headers.iter_mut();
@@ -1080,13 +1035,11 @@ fn parse_headers_iter_uninit<'a>(
             b = next!(bytes);
             if b == b'\r' {
                 expect!(bytes.next() == b'\n' => Err(Error::NewLine));
-                let end = bytes.as_ref().as_ptr() as usize;
-                result = Ok(Status::Complete(end - start));
+                result = Ok(Status::Complete(start_len - bytes.len()));
                 break 'headers;
             }
             if b == b'\n' {
-                let end = bytes.as_ref().as_ptr() as usize;
-                result = Ok(Status::Complete(end - start));
+                result = Ok(Status::Complete(start_len - bytes.len()));
                 break 'headers;
             }
             if !is_header_name_token(b) {
@@ -1102,42 +1055,32 @@ fn parse_headers_iter_uninit<'a>(
                             break;
                         }
                     }
-                    bytes.slice();
+                    bytes.commit();
                     continue 'headers;
                 } else {
                     break 'header Error::HeaderName;
                 }
             }
 
-            #[allow(clippy::never_loop)]
-            // parse header name until colon
-            let header_name: &str = 'name: loop {
-                simd::match_header_name_vectored(bytes);
+            simd::match_header_name_vectored(bytes);
+            let name = if let Some(name) = bytes.take_before(b": ") {
+                name
+            } else {
+                let name = bytes.slice();
                 b = next!(bytes);
-
-                // SAFETY: previously bumped by 1 with next! -> always safe.
-                let bslice = unsafe { bytes.slice_skip(1) };
-                // SAFETY: previous call to match_header_name_vectored ensured all bytes are valid
-                // header name chars, and as such also valid utf-8.
-                let name = unsafe { str::from_utf8_unchecked(bslice) };
-
-                if b == b':' {
-                    break 'name name;
-                }
-
                 if config.allow_spaces_after_header_name {
                     while b == b' ' || b == b'\t' {
                         b = next!(bytes);
-
-                        if b == b':' {
-                            bytes.slice();
-                            break 'name name;
-                        }
                     }
                 }
-
-                break 'header Error::HeaderName;
+                if b != b':' {
+                    break 'header Error::HeaderName;
+                }
+                bytes.commit();
+                name
             };
+            // SAFETY: the first byte and the rest of the name are ASCII token bytes.
+            let header_name = unsafe { str::from_utf8_unchecked(name) };
 
             #[allow(clippy::never_loop)]
             let value_slice = 'value: loop {
@@ -1145,7 +1088,7 @@ fn parse_headers_iter_uninit<'a>(
                 'whitespace_after_colon: loop {
                     b = next!(bytes);
                     if b == b' ' || b == b'\t' {
-                        bytes.slice();
+                        bytes.commit();
                         continue 'whitespace_after_colon;
                     }
                     if is_header_value_token(b) {
@@ -1171,6 +1114,11 @@ fn parse_headers_iter_uninit<'a>(
                     // parse value till EOL
 
                     simd::match_header_value_vectored(bytes);
+                    if !config.allow_obsolete_multiline_headers {
+                        if let Some(value) = bytes.take_before(b"\r\n") {
+                            break 'value value;
+                        }
+                    }
                     b = next!(bytes);
 
                     //found_ctl
@@ -1185,10 +1133,7 @@ fn parse_headers_iter_uninit<'a>(
 
                     maybe_continue_after_obsolete_line_folding!(bytes, 'value_lines);
 
-                    // SAFETY: having just checked that a newline exists, it's safe to skip it.
-                    unsafe {
-                        break 'value bytes.slice_skip(skip);
-                    }
+                    break 'value bytes.slice_skip(skip);
                 }
             };
 
@@ -1234,7 +1179,7 @@ fn parse_headers_iter_uninit<'a>(
             }
             b = next!(bytes);
         }
-        bytes.slice();
+        bytes.commit();
     }
 
     result
@@ -2713,6 +2658,35 @@ mod tests {
         assert_eq!(response.headers.len(), 1);
         assert_eq!(response.headers[0].name, "Space-Before-Header");
         assert_eq!(response.headers[0].value, &b"hello there"[..]);
+    }
+
+    #[test]
+    fn request_headers_borrow_from_input_and_stop_before_body() {
+        let input = b"POST / HTTP/1.1\r\nHost: example.org\r\nContent-Length: 4\r\n\r\ndata";
+        let mut headers = [EMPTY_HEADER; 2];
+        let mut request = Request::new(&mut headers);
+        assert_eq!(request.parse(input), Ok(Status::Complete(input.len() - 4)));
+
+        let host = &request.headers[0];
+        assert_eq!(host.name, "Host");
+        assert_eq!(host.value, b"example.org");
+        assert_eq!(host.name.as_ptr(), input[b"POST / HTTP/1.1\r\n".len()..].as_ptr());
+        assert_eq!(host.value.as_ptr(), input[b"POST / HTTP/1.1\r\nHost: ".len()..].as_ptr());
+    }
+
+    #[test]
+    fn response_reason_stops_before_the_line_ending() {
+        for line in [
+            &b"HTTP/1.1 200 All good\r\nReady: yes\r\n\r\n"[..],
+            &b"HTTP/1.1 200 All good\nReady: yes\n\n"[..],
+        ] {
+            let mut headers = [EMPTY_HEADER; 1];
+            let mut response = Response::new(&mut headers);
+            assert_eq!(response.parse(line), Ok(Status::Complete(line.len())));
+            assert_eq!(response.reason, Some("All good"));
+            assert_eq!(response.headers[0].name, "Ready");
+            assert_eq!(response.headers[0].value, b"yes");
+        }
     }
 
     #[test]

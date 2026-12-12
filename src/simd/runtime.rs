@@ -30,6 +30,7 @@ fn get_runtime_feature() -> u8 {
     feature
 }
 
+#[inline(always)]
 pub fn match_header_name_vectored(bytes: &mut Bytes) {
     super::swar::match_header_name_vectored(bytes);
 }
@@ -45,6 +46,7 @@ pub fn match_uri_vectored(bytes: &mut Bytes) {
     }
 }
 
+#[inline(always)]
 pub fn match_header_value_vectored(bytes: &mut Bytes) {
     // SAFETY: calls are guarded by a feature check
     unsafe {
