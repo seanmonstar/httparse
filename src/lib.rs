@@ -1289,6 +1289,8 @@ pub fn parse_chunk_size(buf: &[u8])
                 size *= RADIX;
                 size += ((b | 0x20) + 10 - b'a') as u64;
             }
+            // RFC 9112 §7.1 requires at least one hex digit before any delimiter.
+            _ if count == 0 => return Err(InvalidChunkSize),
             b'\r' => {
                 match next!(bytes) {
                     b'\n' => break,
@@ -1995,6 +1997,16 @@ mod tests {
         assert_eq!(parse_chunk_size(b"1ffffffffffffffff\r\n"), Err(crate::InvalidChunkSize));
         assert_eq!(parse_chunk_size(b"Affffffffffffffff\r\n"), Err(crate::InvalidChunkSize));
         assert_eq!(parse_chunk_size(b"fffffffffffffffff\r\n"), Err(crate::InvalidChunkSize));
+    }
+
+    #[test]
+    fn test_chunk_size_requires_hex_digit() {
+        assert_eq!(parse_chunk_size(b""), Ok(Status::Partial));
+        assert_eq!(parse_chunk_size(b"\r\n"), Err(crate::InvalidChunkSize));
+        assert_eq!(parse_chunk_size(b";ext\r\n"), Err(crate::InvalidChunkSize));
+        assert_eq!(parse_chunk_size(b" \r\n"), Err(crate::InvalidChunkSize));
+        assert_eq!(parse_chunk_size(b"\t"), Err(crate::InvalidChunkSize));
+        assert_eq!(parse_chunk_size(b"0;ext\r\n"), Ok(Status::Complete((7, 0))));
     }
 
     static RESPONSE_WITH_MULTIPLE_SPACE_DELIMITERS: &[u8] =
