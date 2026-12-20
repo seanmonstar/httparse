@@ -131,7 +131,8 @@ pub use self::sse42_compile_time::*;
 mod avx2_compile_time {
     #[inline(always)]
     pub fn match_header_name_vectored(b: &mut crate::iter::Bytes<'_>) {
-        super::swar::match_header_name_vectored(b);
+        // SAFETY: calls are guarded by a compile time feature check
+        unsafe { super::avx2::match_header_name_vectored(b) }
     }
 
     #[inline(always)]
