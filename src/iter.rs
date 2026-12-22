@@ -45,8 +45,7 @@ impl<'a> Bytes<'a> {
     /// # Safety
     ///
     /// Caller must ensure that `n <= self.len()`, otherwise `self.cursor.add(n)` is UB.
-    /// That means there are at least `n-1` bytes between `self.cursor` and `self.end`
-    /// and `self.cursor.add(n)` is either `self.end` or points to a valid byte.
+    /// If `n == self.len()`, this returns `None`; otherwise it reads the byte at offset `n` from the cursor.
     #[inline]
     pub unsafe fn peek_ahead(&self, n: usize) -> Option<u8> {
         debug_assert!(n <= self.len());
@@ -70,7 +69,7 @@ impl<'a> Bytes<'a> {
     ///
     /// # Safety
     ///
-    /// Caller must ensure that Bytes hasn't been advanced/bumped by more than [`Bytes::len()`].
+    /// Caller must ensure that `!self.is_empty()`.
     #[inline]
     pub unsafe fn bump(&mut self) {
         self.advance(1)
@@ -80,7 +79,8 @@ impl<'a> Bytes<'a> {
     ///
     /// # Safety
     ///
-    /// Caller must ensure that Bytes hasn't been advanced/bumped by more than [`Bytes::len()`].
+    /// Caller must ensure that `n <= self.len()`, so the resulting cursor stays within or
+    /// one byte past the end of the backing slice.
     #[inline]
     pub unsafe fn advance(&mut self, n: usize) {
         self.cursor = self.cursor.add(n);
@@ -126,7 +126,7 @@ impl<'a> Bytes<'a> {
 
     /// # Safety
     ///
-    /// see [`Bytes::advance`] safety comment.
+    /// Caller must ensure that `n <= self.len()`. See [`Bytes::advance`].
     #[inline]
     pub unsafe fn advance_and_commit(&mut self, n: usize) {
         self.advance(n);
@@ -150,7 +150,9 @@ impl<'a> Bytes<'a> {
 
     /// # Safety
     ///
-    /// Must ensure invariant `bytes.start() <= ptr && ptr <= bytes.end()`.
+    /// Caller must ensure that:
+    /// - `self.start() <= ptr && ptr <= self.end()`.
+    /// - `ptr` is derived from the same allocation as `self` with valid read provenance.
     #[inline]
     pub unsafe fn set_cursor(&mut self, ptr: *const u8) {
         debug_assert!(ptr >= self.start);
