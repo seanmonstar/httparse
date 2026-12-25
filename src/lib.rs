@@ -209,6 +209,7 @@ impl<T> Status<T> {
 #[derive(Clone, Debug, Default)]
 pub struct ParserConfig {
     allow_spaces_after_header_name_in_responses: bool,
+    allow_spaces_after_header_name_in_requests: bool,
     allow_obsolete_multiline_headers_in_responses: bool,
     allow_multiple_spaces_in_request_line_delimiters: bool,
     allow_multiple_spaces_in_response_status_delimiters: bool,
@@ -218,6 +219,15 @@ pub struct ParserConfig {
 }
 
 impl ParserConfig {
+    /// Sets whether spaces and tabs should be allowed after header names in requests.
+    pub fn allow_spaces_after_header_name_in_requests(
+        &mut self,
+        value: bool,
+    ) -> &mut Self {
+        self.allow_spaces_after_header_name_in_requests = value;
+        self
+    }
+
     /// Sets whether spaces and tabs should be allowed after header names in responses.
     pub fn allow_spaces_after_header_name_in_responses(
         &mut self,
@@ -504,7 +514,7 @@ impl<'h, 'b> Request<'h, 'b> {
             &mut headers,
             &mut bytes,
             &HeaderParserConfig {
-                allow_spaces_after_header_name: false,
+                allow_spaces_after_header_name: config.allow_spaces_after_header_name_in_requests,
                 allow_obsolete_multiline_headers: false,
                 allow_space_before_first_header_name: config.allow_space_before_first_header_name,
                 ignore_invalid_headers: config.ignore_invalid_headers_in_requests
@@ -1869,6 +1879,35 @@ mod tests {
             .parse_request(&mut request, REQUEST_WITH_WHITESPACE_BETWEEN_HEADER_NAME_AND_COLON);
 
         assert_eq!(result, Ok(Status::Complete(36)));
+    }
+
+    #[test]
+    fn test_allow_request_with_whitespace_between_header_name_and_colon() {
+        let mut headers = [EMPTY_HEADER; 1];
+        let mut request = Request::new(&mut headers[..]);
+        let result = crate::ParserConfig::default()
+            .allow_spaces_after_header_name_in_requests(true)
+            .parse_request(&mut request, REQUEST_WITH_WHITESPACE_BETWEEN_HEADER_NAME_AND_COLON);
+
+        assert_eq!(result, Ok(Status::Complete(36)));
+        assert_eq!(request.method.unwrap(), "GET");
+        assert_eq!(request.path.unwrap(), "/");
+        assert_eq!(request.headers.len(), 1);
+        assert_eq!(request.headers[0].name, "Host");
+        assert_eq!(request.headers[0].value, &b"localhost"[..]);
+    }
+
+    #[test]
+    fn test_allow_spaces_after_header_name_in_requests_does_not_relax_header_values() {
+        // The option only tolerates spaces before the colon; an invalid header
+        // value is still rejected.
+        let mut headers = [EMPTY_HEADER; 1];
+        let mut request = Request::new(&mut headers[..]);
+        let result = crate::ParserConfig::default()
+            .allow_spaces_after_header_name_in_requests(true)
+            .parse_request(&mut request, b"GET / HTTP/1.1\r\nHost : local\x01host\r\n\r\n");
+
+        assert_eq!(result, Err(crate::Error::HeaderValue));
     }
 
     static RESPONSE_WITH_OBSOLETE_LINE_FOLDING_AT_START: &[u8] =
