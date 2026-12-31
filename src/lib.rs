@@ -1313,7 +1313,18 @@ pub fn parse_chunk_size(buf: &[u8])
             // can result in possible message smuggling, we choose to reject
             // that specific byte.
             b'\n' if in_ext => return Err(InvalidChunkSize),
-            // We allow any arbitrary octet once we are in the extension, since
+            // The same reasoning applies to the other control characters:
+            // they are not valid in a chunk extension (RFC 9112 section
+            // 7.1.1 allows only token / quoted-string, whose qdtext excludes
+            // CTLs), and some other parsers treat bytes such as VT (%x0B)
+            // or FF (%x0C) as whitespace, or stop at NUL. Accepting them
+            // here while rejecting them in header values and the start
+            // line would let two parsers disagree on where this line ends.
+            // HTAB is allowed, as it is valid optional whitespace.
+            b'\0'..=b'\x08' | b'\x0b'..=b'\x1f' | b'\x7f' if in_ext => {
+                return Err(InvalidChunkSize)
+            }
+            // We allow any other octet once we are in the extension, since
             // they all get ignored anyway. According to the HTTP spec, valid
             // extensions would have a more strict syntax:
             //     (token ["=" (token | quoted-string)])
@@ -1995,6 +2006,21 @@ mod tests {
         assert_eq!(parse_chunk_size(b"3735AB1;foo bar*\r\n"), Ok(Status::Complete((18, 57891505))));
         assert_eq!(parse_chunk_size(b"3735ab1 ; baz \r\n"), Ok(Status::Complete((16, 57891505))));
         assert_eq!(parse_chunk_size(b"5;foo\nbar\r\n"), Err(crate::InvalidChunkSize));
+        // Control characters other than HTAB are not valid in a chunk
+        // extension, just as they are not valid in header values.
+        for ctl in [0x00u8, 0x01, 0x08, 0x0b, 0x0c, 0x1f, 0x7f] {
+            let buf = [b'5', b';', b'f', b'o', b'o', ctl, b'\r', b'\n'];
+            assert_eq!(
+                parse_chunk_size(&buf),
+                Err(crate::InvalidChunkSize),
+                "CTL {ctl:#04x} in chunk extension"
+            );
+        }
+        // HTAB, SP, VCHAR and obs-text in an extension stay accepted.
+        assert_eq!(
+            parse_chunk_size(b"5;foo\tbar baz\x80\xff\r\n"),
+            Ok(Status::Complete((17, 5)))
+        );
         assert_eq!(parse_chunk_size(b"77a65\r"), Ok(Status::Partial));
         assert_eq!(parse_chunk_size(b"ab"), Ok(Status::Partial));
         assert_eq!(parse_chunk_size(b"567f8a\rfoo"), Err(crate::InvalidChunkSize));
