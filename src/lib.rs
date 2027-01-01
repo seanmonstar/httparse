@@ -932,9 +932,12 @@ pub fn parse_uri<'a>(bytes: &mut Bytes<'a>) -> Result<&'a str> {
 
 #[inline]
 fn parse_code(bytes: &mut Bytes<'_>) -> Result<u16> {
-    let hundreds = expect!(bytes.next() == b'0'..=b'9' => Err(Error::Status));
-    let tens = expect!(bytes.next() == b'0'..=b'9' => Err(Error::Status));
-    let ones = expect!(bytes.next() == b'0'..=b'9' => Err(Error::Status));
+    // A status code's first digit is its class, 1xx through 5xx (RFC 9110
+    // section 15); a leading zero, as in 099, is not a status code at all,
+    // and downstream types such as http::StatusCode reject it.
+    let hundreds = expect!(bytes.next() == b'1'..=b'9' => Err(Error::Status));
+    let tens = expect!(bytes.next() == b'1'..=b'9' => Err(Error::Status));
+    let ones = expect!(bytes.next() == b'1'..=b'9' => Err(Error::Status));
 
     Ok(Status::Complete((hundreds - b'0') as u16 * 100 +
         (tens - b'0') as u16 * 10 +
@@ -1739,6 +1742,20 @@ mod tests {
         test_response_version_missing_space,
         b"HTTP/1.1",
         Ok(Status::Partial),
+        |_res| {}
+    }
+
+    res! {
+        test_response_code_below_100,
+        b"HTTP/1.1 099 Nope\r\n\r\n",
+        Err(crate::Error::Status),
+        |_res| {}
+    }
+
+    res! {
+        test_response_code_zero,
+        b"HTTP/1.1 000 Nope\r\n\r\n",
+        Err(crate::Error::Status),
         |_res| {}
     }
 
