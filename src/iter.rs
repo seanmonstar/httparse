@@ -99,24 +99,16 @@ impl<'a> Bytes<'a> {
 
     #[inline]
     pub fn slice(&mut self) -> &'a [u8] {
-        // SAFETY: not moving position at all, so it's safe
-        let slice = unsafe { slice_from_ptr_range(self.start, self.cursor) };
+        let slice = self.consumed();
         self.commit();
         slice
     }
 
-    // TODO: this is an anti-pattern, should be removed
-    /// Deprecated. Do not use!
-    /// # Safety
-    ///
-    /// Caller must ensure that `skip` is at most the number of advances (i.e., `bytes.advance(3)`
-    /// implies a skip of at most 3).
+    /// Bytes consumed since the last commit, without committing them yet.
     #[inline]
-    pub unsafe fn slice_skip(&mut self, skip: usize) -> &'a [u8] {
-        debug_assert!(skip <= self.cursor.offset_from(self.start) as usize);
-        let head = slice_from_ptr_range(self.start, self.cursor.sub(skip));
-        self.commit();
-        head
+    pub(crate) fn consumed(&self) -> &'a [u8] {
+        // SAFETY: start and cursor belong to the same slice and start <= cursor.
+        unsafe { slice_from_ptr_range(self.start, self.cursor) }
     }
 
     #[inline]
