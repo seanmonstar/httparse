@@ -801,8 +801,10 @@ pub fn parse_method<'a>(bytes: &mut Bytes<'a>) -> Result<&'a str> {
         Some(GET) => {
             // SAFETY: we matched "GET " which has 4 bytes and is ASCII
             let method = unsafe {
-                bytes.advance(4); // advance cursor past "GET "
-                str::from_utf8_unchecked(bytes.slice_skip(1)) // "GET" without space
+                bytes.advance(3);
+                let method = bytes.consumed();
+                bytes.advance_and_commit(1); // space
+                str::from_utf8_unchecked(method)
             };
             Ok(Status::Complete(method))
         }
@@ -814,8 +816,10 @@ pub fn parse_method<'a>(bytes: &mut Bytes<'a>) -> Result<&'a str> {
         Some(POST) if unsafe { bytes.peek_ahead(4) } == Some(b' ') => {
             // SAFETY: we matched "POST " which has 5 bytes
             let method = unsafe {
-                bytes.advance(5); // advance cursor past "POST "
-                str::from_utf8_unchecked(bytes.slice_skip(1)) // "POST" without space
+                bytes.advance(4);
+                let method = bytes.consumed();
+                bytes.advance_and_commit(1); // space
+                str::from_utf8_unchecked(method)
             };
             Ok(Status::Complete(method))
         }
@@ -839,48 +843,27 @@ pub fn parse_method<'a>(bytes: &mut Bytes<'a>) -> Result<&'a str> {
 #[inline]
 fn parse_reason<'a>(bytes: &mut Bytes<'a>) -> Result<&'a str> {
     let mut seen_obs_text = false;
-    loop {
+    let reason = loop {
+        let reason = bytes.consumed();
         let b = next!(bytes);
         if b == b'\r' {
             expect!(bytes.next() == b'\n' => Err(Error::Status));
-            return Ok(Status::Complete(
-                // SAFETY: (1) calling bytes.slice_skip(2) is safe, because at least two next! calls
-                // advance the bytes iterator.
-                // (2) calling from_utf8_unchecked is safe, because the bytes returned by slice_skip
-                // were validated to be allowed US-ASCII chars by the other arms of the if/else or
-                // otherwise `seen_obs_text` is true and an empty string is returned instead.
-                unsafe {
-                    let bytes = bytes.slice_skip(2);
-                    if !seen_obs_text {
-                        // all bytes up till `i` must have been HTAB / SP / VCHAR
-                        str::from_utf8_unchecked(bytes)
-                    } else {
-                        // obs-text characters were found, so return the fallback empty string
-                        ""
-                    }
-                },
-            ));
+            break reason;
         } else if b == b'\n' {
-            return Ok(Status::Complete(
-                // SAFETY: (1) calling bytes.slice_skip(1) is safe, because at least one next! call
-                // advance the bytes iterator.
-                // (2) see (2) of safety comment above.
-                unsafe {
-                    let bytes = bytes.slice_skip(1);
-                    if !seen_obs_text {
-                        // all bytes up till `i` must have been HTAB / SP / VCHAR
-                        str::from_utf8_unchecked(bytes)
-                    } else {
-                        // obs-text characters were found, so return the fallback empty string
-                        ""
-                    }
-                },
-            ));
+            break reason;
         } else if !(b == 0x09 || b == b' ' || (0x21..=0x7E).contains(&b) || b >= 0x80) {
             return Err(Error::Status);
         } else if b >= 0x80 {
             seen_obs_text = true;
         }
+    };
+
+    bytes.commit();
+    if seen_obs_text {
+        Ok(Status::Complete(""))
+    } else {
+        // SAFETY: the loop accepted only HTAB, SP and visible ASCII in this case.
+        Ok(Status::Complete(unsafe { str::from_utf8_unchecked(reason) }))
     }
 }
 
@@ -893,11 +876,13 @@ fn parse_token<'a>(bytes: &mut Bytes<'a>) -> Result<&'a str> {
     }
 
     loop {
+        let token = bytes.consumed();
         let b = next!(bytes);
         if b == b' ' {
+            bytes.commit();
             return Ok(Status::Complete(
-                // SAFETY: all bytes up till `i` must have been `is_method_token` and therefore also utf-8.
-                unsafe { str::from_utf8_unchecked(bytes.slice_skip(1)) },
+                // SAFETY: all bytes in the token passed is_method_token and are ASCII.
+                unsafe { str::from_utf8_unchecked(token) },
             ));
         } else if !is_method_token(b) {
             return Err(Error::Token);
@@ -912,16 +897,16 @@ fn parse_token<'a>(bytes: &mut Bytes<'a>) -> Result<&'a str> {
 pub fn parse_uri<'a>(bytes: &mut Bytes<'a>) -> Result<&'a str> {
     let start = bytes.pos();
     simd::match_uri_vectored(bytes);
-    let end = bytes.pos();
+    let uri = bytes.consumed();
 
     if next!(bytes) == b' ' {
         // URI must have at least one char
-        if end == start {
+        if uri.len() == start {
             return Err(Error::Token);
         }
 
-        // SAFETY: all bytes up till `i` must have been `is_token` and therefore also utf-8.
-        match str::from_utf8(unsafe { bytes.slice_skip(1) }) {
+        bytes.commit();
+        match str::from_utf8(uri) {
             Ok(uri) => Ok(Status::Complete(uri)),
             Err(_) => Err(Error::Token),
         }
@@ -1113,10 +1098,10 @@ fn parse_headers_iter_uninit<'a>(
             // parse header name until colon
             let header_name: &str = 'name: loop {
                 simd::match_header_name_vectored(bytes);
+                let bslice = bytes.consumed();
                 b = next!(bytes);
+                bytes.commit();
 
-                // SAFETY: previously bumped by 1 with next! -> always safe.
-                let bslice = unsafe { bytes.slice_skip(1) };
                 // SAFETY: previous call to match_header_name_vectored ensured all bytes are valid
                 // header name chars, and as such also valid utf-8.
                 let name = unsafe { str::from_utf8_unchecked(bslice) };
@@ -1168,27 +1153,21 @@ fn parse_headers_iter_uninit<'a>(
                 }
 
                 'value_lines: loop {
-                    // parse value till EOL
-
+                    // Keep the whole value until we know this is the final line.
                     simd::match_header_value_vectored(bytes);
+                    let value = bytes.consumed();
                     b = next!(bytes);
 
-                    //found_ctl
-                    let skip = if b == b'\r' {
+                    if b == b'\r' {
                         expect!(bytes.next() == b'\n' => Err(Error::HeaderValue));
-                        2
-                    } else if b == b'\n' {
-                        1
-                    } else {
+                    } else if b != b'\n' {
                         break 'header Error::HeaderValue;
-                    };
+                    }
 
                     maybe_continue_after_obsolete_line_folding!(bytes, 'value_lines);
 
-                    // SAFETY: having just checked that a newline exists, it's safe to skip it.
-                    unsafe {
-                        break 'value bytes.slice_skip(skip);
-                    }
+                    bytes.commit();
+                    break 'value value;
                 }
             };
 
@@ -2683,21 +2662,18 @@ mod tests {
 
     #[test]
     fn test_method_within_buffer() {
-        const REQUEST: &[u8] = b"GET / HTTP/1.1\r\n\r\n";
-
-        let mut headers = [EMPTY_HEADER; 0];
-        let mut request = Request::new(&mut headers[..]);
-
-        crate::ParserConfig::default()
-            .parse_request(&mut request, REQUEST)
-            .unwrap();
-
-        // SAFETY: will not wrap
-        let buf_end = unsafe { REQUEST.as_ptr().add(REQUEST.len()) };
-        // Check that the method str is within the buffer
-        let method = request.method.unwrap();
-        assert!(REQUEST.as_ptr() <= method.as_ptr());
-        assert!(method.as_ptr() <= buf_end);
+        for (buf, method) in [
+            (&b"GET / HTTP/1.1\r\n\r\n"[..], "GET"),
+            (&b"POST / HTTP/1.1\r\n\r\n"[..], "POST"),
+            (&b"OPTIONS / HTTP/1.1\r\n\r\n"[..], "OPTIONS"),
+        ] {
+            let mut headers = [];
+            let mut request = Request::new(&mut headers);
+            assert_eq!(request.parse(buf), Ok(Status::Complete(buf.len())));
+            assert_eq!(request.method, Some(method));
+            assert_eq!(request.method.unwrap().as_ptr(), buf.as_ptr());
+            assert_eq!(request.path, Some("/"));
+        }
     }
 
      static RESPONSE_WITH_SPACE_BEFORE_FIRST_HEADER: &[u8] =
